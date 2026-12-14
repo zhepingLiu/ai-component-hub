@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Protocol
@@ -9,6 +10,8 @@ from uuid import uuid4
 import httpx
 
 from .schema import CustomerListRequest, CustomerProviderConfig, HttpApiConfig
+
+logger = logging.getLogger(__name__)
 
 
 class RetryableCustomerApiError(RuntimeError):
@@ -33,7 +36,8 @@ class CustomerDataProvider(Protocol):
     async def list_employee_ids(self, customer_id: str) -> list[str]: ...
 
     async def get_aggregate_data(
-        self, customer_id: str, emp_user_id: str, request: dict[str, Any]
+        self, customer_id: str, emp_user_id: str, request: dict[str, Any],
+        *, batch_id: str | None = None, group_index: int | None = None,
     ) -> Any: ...
 
 
@@ -108,11 +112,16 @@ class HttpCustomerDataProvider:
         customer_id: str,
         emp_user_id: str,
         request: dict[str, Any],
+        *,
+        batch_id: str | None = None,
+        group_index: int | None = None,
     ) -> dict[str, Any]:
         data_dt = self._format_data_date(request.get("dataDate"))
         follow_plan, messages, dynamic, briefing = await asyncio.gather(
             self._get_follow_plan(customer_id),
-            self._get_all_chat_messages(customer_id, emp_user_id, data_dt),
+            self._get_all_chat_messages(
+                customer_id, emp_user_id, data_dt, batch_id=batch_id, group_index=group_index
+            ),
             self._get_customer_dynamic(customer_id),
             self._get_customer_briefing(customer_id, emp_user_id),
         )
@@ -186,6 +195,9 @@ class HttpCustomerDataProvider:
         customer_id: str,
         emp_user_id: str,
         data_dt: str,
+        *,
+        batch_id: str | None = None,
+        group_index: int | None = None,
     ) -> dict[str, Any]:
         page_num = 1
         page_size = 2000
@@ -193,6 +205,7 @@ class HttpCustomerDataProvider:
         aggregate: dict[str, Any] | None = None
 
         while True:
+            headers = self._customer_api_headers()
             payload = await self._request(
                 self.config.chat_messages_api,
                 {
@@ -202,7 +215,7 @@ class HttpCustomerDataProvider:
                     "pageNum": page_num,
                     "pageSize": page_size,
                 },
-                extra_headers=self._customer_api_headers(),
+                extra_headers=headers,
             )
             page = self._extract(payload, "data")
             if not isinstance(page, dict):
@@ -216,6 +229,19 @@ class HttpCustomerDataProvider:
                 raise PermanentCustomerApiError(
                     "chat response 'data.totalNum' is not a valid integer"
                 ) from exc
+
+            logger.info({
+                "event": "kehutong.chat_messages.page",
+                "batch_id": batch_id,
+                "group_index": group_index,
+                "upstream_trace_id": headers["traceId"],
+                "data_dt": data_dt,
+                "page_num": page_num,
+                "page_size": page_size,
+                "state_code": payload.get("stateCode"),
+                "total_num": total_num,
+                "row_count": len(rows),
+            })
 
             if aggregate is None:
                 aggregate = dict(page)

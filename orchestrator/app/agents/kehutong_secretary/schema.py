@@ -35,7 +35,6 @@ class KehutongInputs(BaseModel):
 class KehutongOptions(BaseModel):
     batch: BatchOptions = Field(default_factory=BatchOptions)
     scheduled_at: datetime | None = None
-    groups_per_request: int = Field(default=1, ge=1, strict=True)
     max_customers: int = Field(default=10000, ge=1, le=100000)
     deduplicate_customer_ids: bool = True
     fail_on_any_task_error: bool = False

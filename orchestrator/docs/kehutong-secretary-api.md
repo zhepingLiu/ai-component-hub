@@ -8,7 +8,7 @@
 - 对外地址：`/api/agents/kehutong-secretary`
 - Content-Type：`application/json`
 
-该接口创建一个异步、可持久化的客户批处理任务。系统先查询活跃客户列表，再查询每个客户的好友关系。全部关系查询成功后，按客户列表及员工关系顺序，将每 `options.groups_per_request` 个 `(customer_id, emp_user_id)` 组合创建为一个子任务，读取各组合的聊天记录及客户跟进计划，一次调用目标 Agent。同一客户的员工优先填充当前请求，不足时用下一个客户补齐；同一客户可以跨请求拆分，最后不足容量时按实际组数发送。默认值为 `1`，保持原来的单组行为。子任务按客户列表及关系响应的顺序串行执行，前一任务重试期间后续任务等待；前一任务成功或最终失败后继续下一任务。
+该接口创建一个异步、可持久化的客户批处理任务。系统查询本页活跃客户及其员工关系，将所有 `(customer_id, emp_user_id)` 组合放入一个子任务。执行时读取每个组合的聊天记录和跟进计划，汇总为原生数组 `aggregateData`，一次调用目标 Agent。数组内的任务调度和处理并行数由目标 Agent 决定，无需传入组数参数。没有组合时不创建子任务，也不调用目标 Agent。
 
 ### 1.2 请求参数
 
@@ -25,13 +25,12 @@
 | `inputs.customer_data_request.dataDate`       | string(date)            |   否 | 上海时区当天日期   | 业务日期，请求格式为 `YYYY-MM-DD`；调用聊天接口时转换为 `YYYYMMDD`                                                 |
 | `options`                                     | object                  |   否 | `{}`               | 执行选项                                                                                                           |
 | `options.scheduled_at`                        | string(datetime) / null |   否 | `null`             | 定时执行时间，必须包含时区偏移，例如 `2026-09-18T20:00:00+08:00`                                                   |
-| `options.groups_per_request` | integer | 否 | `1` | 单次目标 Agent 请求最多包含的客户—员工组合数，必须为正整数；与批次及调用并发数无关 |
 | `options.max_customers`                       | integer                 |   否 | `10000`            | 单批次最大客户数，取值范围 `1~100000`；查询结果超过该值时批次失败                                                  |
 | `options.deduplicate_customer_ids`            | boolean                 |   否 | `true`             | 是否按首次出现顺序去重客户号                                                                                       |
 | `options.fail_on_any_task_error`              | boolean                 |   否 | `false`            | 为 `true` 时，只要有客户子任务失败，最终 Agent 状态即为 `FAILED`；为 `false` 时允许部分失败并返回结果汇总          |
 | `options.agent_options`                       | object                  |   否 | `{}`               | 原样传给目标 Agent 的扩展选项                                                                                      |
 | `options.batch`                               | object                  |   否 | `{}`               | 批处理、超时和重试配置                                                                                             |
-| `options.batch.max_concurrency`               | integer                 |   否 | `10`               | 并发上限，范围 `1~100`；本业务通过任务依赖保持串行                                                                                   |
+| `options.batch.max_concurrency`               | integer                 |   否 | `10`               | 并发上限，范围 `1~100`；本业务最多创建一个子任务，不控制下游数组内并行数                                                                                   |
 | `options.batch.max_attempts`                  | integer                 |   否 | `3`                | 单个客户任务最大尝试次数，范围 `1~10`                                                                              |
 | `options.batch.task_timeout_seconds`          | integer                 |   否 | `300`              | 单个客户任务超时秒数，范围 `10~86400`                                                                              |
 | `options.batch.retry_delays_seconds`          | integer[]               |   否 | `[60,300,1200]`    | 客户任务重试等待秒数；每项范围 `0~86400`                                                                           |
@@ -59,7 +58,6 @@ curl -X POST '{gateway_base_url}/api/agents/kehutong-secretary' \
       }
     },
     "options": {
-      "groups_per_request": 3,
       "max_customers": 10000,
       "deduplicate_customer_ids": true,
       "fail_on_any_task_error": false,
@@ -361,15 +359,14 @@ GET `/api/agents/kehutong-secretary?request_id=...` 的完成响应在 `data.res
 
 默认传给目标 Agent 的字段如下；字段名可在 `agents.yaml` 中修改：
 
-| 默认字段         | 类型         | 说明                                                                            |
-| ---------------- | ------------ | ------------------------------------------------------------------------------- |
-| `customerId`     | string       | 客户号；由 `agent_customer_id_field` 配置字段名                                 |
-| `aggregateData`  | string(JSON) | 上述聚合对象序列化后的 JSON 字符串；由 `agent_customer_data_field` 配置字段名   |
-| `batchRequestId` | string       | 格式为 `{batch_id}:{business_key}`，其中 business_key 为客户和员工 ID 的 JSON 数组字符串；由 `agent_batch_request_id_field` 配置字段名 |
+| 默认字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `aggregateData` | array | 本页所有组合的原生数组，由 `agent_customer_data_field` 配置字段名 |
+| `batchRequestId` | string | `{batch_id}:all_customer_relations`，由 `agent_batch_request_id_field` 配置字段名；重试保持不变 |
 
-### 5.1 多组请求与返回格式
+### 5.1 全量数组请求与返回格式
 
-当 `options.groups_per_request > 1` 时，`aggregateData` 为下面数组序列化后的 JSON 字符串。每项包含客户和员工标识，以及原有聚合对象。即使最后一次只有一组，也保持数组格式；不再发送顶层 `customerId`。`aggregateData` 和 `batchRequestId` 仍支持原有字段名配置。
+不再使用 `groups_per_request` 参数。`aggregateData` 直接传入下面的数组，不进行 JSON 字符串序列化。每项保留客户、员工标识以及原有聚合对象；只有一个组合时也使用数组。不发送顶层 `customerId`。
 
 ```json
 [
@@ -397,13 +394,11 @@ GET `/api/agents/kehutong-secretary?request_id=...` 的完成响应在 `data.res
 }
 ```
 
-`result` 可以为任意 JSON 值。系统按 `(customer_id, emp_user_id)` 匹配，允许返回顺序不同；缺失、重复或不属于当前请求的组合，以及无效 JSON，都会导致该请求失败并按配置重试。启用多组模式前，目标 Agent 需要支持此输入和输出格式。
+`result` 可以为任意 JSON 值。系统按 `(customer_id, emp_user_id)` 匹配，允许返回顺序不同；缺失、重复或不属于当前请求的组合，以及无效 JSON，都会导致该请求失败并按配置重试。目标 Agent 需要支持此输入和输出格式。
 
-多组请求的 `business_key` 是组合数组，例如 `[["customer-A","employee-1"],["customer-B","employee-2"]]`。`batchRequestId` 仍为 `{batch_id}:{business_key}`，重试保持不变。
+一次请求对应一个持久化子任务，也是超时、重试、取消和失败处理的单位。任一组合的数据读取失败时，不调用目标 Agent；重试会重新读取全部组合的数据并重新调用。数组内部的并行分析由目标 Agent 完成。系统仅使用本次客户列表查询页中的客户，不自动请求下一页。
 
-每个请求是一个持久化子任务，也是超时、重试、取消和失败处理的单位。任一组合的数据读取失败时，该次请求不会调用目标 Agent；重试会重新读取整个请求的数据。请求之间仍串行执行，组内的并行分析由目标 Agent 完成。系统仅使用本次客户列表查询页中的客户补齐，不自动请求下一页。
-
-批次接口和最终 `summary` 中的计数均为请求任务数；结果文件的 `customers` 则按组合展开，保留每组自己的结果。一个请求最终失败或取消时，其所有组合共享该任务状态、尝试次数和错误信息。
+批次接口和最终 `summary` 按请求任务数统计，因此 `total` 为 `0` 或 `1`；结果文件的 `customers` 按组合展开，保留各自结果。请求最终失败或取消时，所有组合共享该任务状态、尝试次数和错误信息。
 
 ## 6. 完成回调(当前未配置)
 

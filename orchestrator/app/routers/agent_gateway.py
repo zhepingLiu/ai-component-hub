@@ -42,7 +42,10 @@ def _resolve_agent_target(request: Request, name: str) -> tuple[str | None, dict
             base = cfg.get("base_url") or cfg.get("host")
             path = cfg.get("path", "")
             if base:
-                url = str(base).rstrip("/") + "/" + str(path).lstrip("/")
+                # Preserve the configured URL when no extra path is supplied.
+                url = str(base)
+                if path:
+                    url = url.rstrip("/") + "/" + str(path).lstrip("/")
         query = cfg.get("query", {}) or {}
         headers = cfg.get("headers", {}) or {}
         return url, dict(query), dict(headers)

@@ -58,7 +58,7 @@ class GenericAgentClientTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(client_module.httpx, "AsyncClient", FakeAsyncClient):
             result = await client.run(
                 local_file_paths=[],
-                inputs={"aggregateData": '{"msgs":{"rows":[{"content":"hello"}]}}'},
+                inputs={"parameters": {"aggregateData": '{"msgs":{"rows":[{"content":"hello"}]}}'}},
                 options={"stream": False},
             )
 
@@ -80,6 +80,24 @@ class GenericAgentClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("inputs", run_payload)
         self.assertEqual(run_payload["stream"], False)
         self.assertNotIn("file_ids", run_payload)
+
+    async def test_run_expands_existing_file_ids_and_query_at_top_level(self) -> None:
+        FakeAsyncClient.responses = [
+            FakeResponse({"conversation_id": "conv-1"}),
+            FakeResponse({"ok": True}),
+        ]
+        client = GenericAgentClient(base_url="http://ab", authorization="sk-test", app_id="app-1")
+        inputs = {"stream": False, "query": "1", "file_ids": ["file-existing"]}
+
+        with patch.object(client_module.httpx, "AsyncClient", FakeAsyncClient):
+            result = await client.run(local_file_paths=[], inputs=inputs, options={})
+
+        self.assertTrue(result.ok)
+        self.assertEqual(len(FakeAsyncClient.calls), 2)
+        self.assertEqual(
+            FakeAsyncClient.calls[1]["json"],
+            {"app_id": "app-1", "conversation_id": "conv-1", **inputs},
+        )
 
     async def test_run_with_one_file_uploads_then_runs_with_file_id(self) -> None:
         FakeAsyncClient.responses = [

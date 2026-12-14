@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -15,6 +16,8 @@ from .client import (
 )
 from .result_delivery import publish_kehutong_result
 from .schema import KehutongBatchPayload
+
+logger = logging.getLogger(__name__)
 
 
 class KehutongSecretaryBatchDefinition(BatchAgentDefinition):
@@ -46,7 +49,6 @@ class KehutongSecretaryBatchDefinition(BatchAgentDefinition):
         return {
             "last_id": page.last_id,
             "customer_relations": relations,
-            "groups_per_request": payload.options.groups_per_request,
             "customer_data_request": payload.inputs.customer_data_request.model_dump(mode="json"),
             "agent_inputs": self.build_agent_inputs(),
             "agent_options": payload.options.agent_options,
@@ -63,17 +65,10 @@ class KehutongSecretaryBatchDefinition(BatchAgentDefinition):
         runtime_context: dict[str, Any],
     ) -> AsyncIterator[BatchTaskSpec]:
         relations = runtime_context["customer_relations"]
-        size = runtime_context.get("groups_per_request", 1)
-        for offset in range(0, len(relations), size):
-            group = relations[offset:offset + size]
-            pairs = [[r["customer_id"], r["emp_user_id"]] for r in group]
+        if relations:
             yield BatchTaskSpec(
-                business_key=json.dumps(
-                    pairs[0] if size == 1 else pairs,
-                    ensure_ascii=False, separators=(",", ":"),
-                ),
-                payload=dict(group[0]) if size == 1 else {"groups": group},
-                wait_for_previous=True,
+                business_key="all_customer_relations",
+                payload={"groups": relations},
             )
 
     async def execute_task(
@@ -82,20 +77,21 @@ class KehutongSecretaryBatchDefinition(BatchAgentDefinition):
         task: TaskRecord,
         runtime_context: dict[str, Any],
     ) -> TaskExecutionResult:
-        grouped = "groups" in task.payload
-        relations = task.payload["groups"] if grouped else [task.payload]
+        relations = task.payload["groups"]
         agent_request_id = f"{ctx.batch.batch_id}:{task.business_key}"
         config = self.agent_config(ctx)
         try:
             provider = build_customer_provider(config)
             groups = []
-            for relation in relations:
+            for group_index, relation in enumerate(relations):
                 customer_id = str(relation["customer_id"])
                 emp_user_id = str(relation["emp_user_id"])
                 aggregate_data = await provider.get_aggregate_data(
                     customer_id,
                     emp_user_id,
                     dict(runtime_context.get("customer_data_request") or {}),
+                    batch_id=ctx.batch.batch_id,
+                    group_index=group_index,
                 )
                 groups.append({
                     "customer_id": customer_id,
@@ -113,17 +109,8 @@ class KehutongSecretaryBatchDefinition(BatchAgentDefinition):
         customer_id_field = str(config.get("agent_customer_id_field", "customerId"))
         customer_data_field = str(config.get("agent_customer_data_field", "aggregateData"))
         request_id_field = str(config.get("agent_batch_request_id_field", "batchRequestId"))
-        # Multi-group requests identify customers inside each group, never by
-        # a misleading single top-level customer ID.
-        if grouped:
-            agent_inputs.pop(customer_id_field, None)
-        else:
-            agent_inputs[customer_id_field] = customer_id
-        agent_inputs[customer_data_field] = json.dumps(
-            groups if grouped else aggregate_data,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        agent_inputs.pop(customer_id_field, None)
+        agent_inputs[customer_data_field] = groups
         agent_inputs[request_id_field] = agent_request_id
 
         target_config = config.get("target_agent", {}) or {}
@@ -135,10 +122,25 @@ class KehutongSecretaryBatchDefinition(BatchAgentDefinition):
         try:
             from ..generic_agent.workflow import build_generic_agent_client
 
+            agent_options = dict(runtime_context.get("agent_options") or {})
+            row_counts = []
+            for group in groups:
+                messages = group["aggregate_data"].get("msgs")
+                rows = messages.get("rows") if isinstance(messages, dict) else None
+                row_counts.append(len(rows) if isinstance(rows, list) else None)
+            logger.info({
+                "event": "kehutong.aggregate_data.ready",
+                "batch_id": ctx.batch.batch_id,
+                "agent_request_id": agent_request_id,
+                "aggregate_data_field": customer_data_field,
+                "group_count": len(groups),
+                "chat_row_counts": row_counts,
+                "parameters_overridden": "parameters" in agent_options,
+            })
             agent_result = await build_generic_agent_client(target_config).run(
                 local_file_paths=[],
-                inputs=agent_inputs,
-                options=dict(runtime_context.get("agent_options") or {}),
+                inputs={"parameters": agent_inputs},
+                options=agent_options,
             )
         except Exception as exc:
             return TaskExecutionResult.retryable_failure("TARGET_AGENT_ERROR", str(exc))
@@ -147,23 +149,14 @@ class KehutongSecretaryBatchDefinition(BatchAgentDefinition):
                 "TARGET_AGENT_FAILED",
                 agent_result.error or "target agent failed",
             )
-        if grouped:
-            try:
-                results = self.parse_group_results(agent_result.data, relations)
-            except (ValueError, TypeError, KeyError) as exc:
-                return TaskExecutionResult.retryable_failure("TARGET_AGENT_RESULT_INVALID", str(exc))
-            return TaskExecutionResult.succeeded({
-                "groups": results,
-                "agent_request_id": agent_request_id,
-            })
-        return TaskExecutionResult.succeeded(
-            {
-                "customer_id": customer_id,
-                "emp_user_id": emp_user_id,
-                "agent_request_id": agent_request_id,
-                "result": agent_result.data,
-            }
-        )
+        try:
+            results = self.parse_group_results(agent_result.data, relations)
+        except (ValueError, TypeError, KeyError) as exc:
+            return TaskExecutionResult.retryable_failure("TARGET_AGENT_RESULT_INVALID", str(exc))
+        return TaskExecutionResult.succeeded({
+            "groups": results,
+            "agent_request_id": agent_request_id,
+        })
 
     @staticmethod
     def parse_group_results(data: Any, relations: list[dict[str, Any]]) -> list[dict[str, Any]]:

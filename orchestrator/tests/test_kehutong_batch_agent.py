@@ -190,13 +190,21 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ],
         }
-        with patch.object(client_module.httpx, "AsyncClient", FakeAsyncClient):
+        with (
+            patch.object(client_module.httpx, "AsyncClient", FakeAsyncClient),
+            self.assertLogs(client_module.logger, level="INFO") as chat_logs,
+        ):
             ids = await provider.list_customer_ids(
                 {"last_id": 1000, "pageSize": 50}
             )
             employees = await provider.list_employee_ids("1001")
-            data = await provider.get_aggregate_data("1001", employees[0], {"dataDate": "2026-08-26"})
+            data = await provider.get_aggregate_data(
+                "1001", employees[0], {"dataDate": "2026-08-26"}, batch_id="bat-1", group_index=0
+            )
 
+        pages = [record.msg for record in chat_logs.records]
+        self.assertEqual([(p["page_num"], p["row_count"]) for p in pages], [(1, 2), (2, 1)])
+        self.assertEqual([(p["batch_id"], p["group_index"]) for p in pages], [("bat-1", 0)] * 2)
         self.assertEqual(ids, ["1001", "1002"])
         self.assertEqual(employees, ["manager-1"])
         relation_call = next(c for c in FakeAsyncClient.calls if c["url"].endswith("/relations"))
@@ -486,7 +494,7 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(provider, "_request", AsyncMock(return_value={"stateCode": "0000", "data": []})):
             self.assertEqual(await provider.list_employee_ids("a"), [])
 
-    async def test_prepare_resolves_relations_before_generating_ordered_pair_tasks(self):
+    async def test_prepare_resolves_relations_before_generating_one_task(self):
         definition = KehutongSecretaryBatchDefinition()
         ctx = SimpleNamespace()
         provider = SimpleNamespace(
@@ -502,21 +510,16 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime["last_id"], 123)
         self.assertEqual([call.args for call in provider.list_employee_ids.await_args_list], [("a",), ("b",), ("c",)])
         specs = [spec async for spec in definition.produce_tasks(ctx, {}, runtime)]
-        self.assertEqual([spec.payload for spec in specs], [
+        self.assertEqual(specs[0].payload["groups"], [
             {"customer_id": customer, "emp_user_id": employee}
             for customer, employee in [("a", "1"), ("a", "2"), ("a", "3"), ("c", "1")]
         ])
-        self.assertEqual(len({spec.business_key for spec in specs}), 4)
-        self.assertTrue(all(spec.wait_for_previous for spec in specs))
+        self.assertEqual(len(specs), 1)
 
-    def test_groups_per_request_requires_positive_integer(self):
-        from pydantic import ValidationError
-        self.assertEqual(KehutongSecretaryReq().options.groups_per_request, 1)
-        for value in (0, -1, True, "3", 1.5):
-            with self.subTest(value=value), self.assertRaises(ValidationError):
-                KehutongSecretaryReq.model_validate({"options": {"groups_per_request": value}})
+    def test_options_no_longer_expose_groups_per_request(self):
+        self.assertNotIn("groups_per_request", KehutongSecretaryReq().options.model_dump())
 
-    async def test_grouping_preserves_customer_order_and_splits_across_requests(self):
+    async def test_all_relations_share_one_task_and_empty_page_has_no_task(self):
         definition = KehutongSecretaryBatchDefinition()
         provider = SimpleNamespace(
             list_customer_page=AsyncMock(return_value=CustomerPage(["a", "empty", "b"], 123)),
@@ -524,7 +527,7 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
         )
         with (
             patch.object(definition, "envelope", return_value=SimpleNamespace(
-                payload={"options": {"groups_per_request": 3}})),
+                payload={})),
             patch.object(definition, "agent_config", return_value={}),
             patch.object(definition_module, "build_customer_provider", return_value=provider),
         ):
@@ -533,10 +536,9 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([
             [(r["customer_id"], r["emp_user_id"]) for r in spec.payload["groups"]]
             for spec in specs
-        ], [[("a", "1"), ("a", "2"), ("b", "1")],
-            [("b", "2"), ("b", "3"), ("b", "4")], [("b", "5")]])
-        self.assertEqual(len({spec.business_key for spec in specs}), 3)
-        self.assertTrue(all(spec.wait_for_previous for spec in specs))
+        ], [[("a", "1"), ("a", "2"), ("b", "1"),
+             ("b", "2"), ("b", "3"), ("b", "4"), ("b", "5")]])
+        self.assertEqual(len(specs), 1)
         runtime["customer_relations"] = []
         self.assertEqual([spec async for spec in definition.produce_tasks(SimpleNamespace(), {}, runtime)], [])
 
@@ -560,9 +562,9 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
                 result = await definition.execute_task(
                     SimpleNamespace(batch=SimpleNamespace(batch_id="bat-1")), task, {})
             target.run.assert_awaited_once()
-            inputs = target.run.await_args.kwargs["inputs"]
+            inputs = target.run.await_args.kwargs["inputs"]["parameters"]
             self.assertNotIn("customerId", inputs)
-            self.assertEqual(json.loads(inputs["aggregateData"]), [
+            self.assertEqual(inputs["aggregateData"], [
                 {**r, "aggregate_data": {"msgs": r["customer_id"]}} for r in selected])
             self.assertEqual([r["result"]["answer"] for r in result.output["groups"]],
                              [r["customer_id"] for r in selected])
@@ -596,12 +598,12 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
         }
         provider = SimpleNamespace(get_aggregate_data=AsyncMock(return_value=aggregate_data))
         target_client = SimpleNamespace(
-            run=AsyncMock(return_value=SimpleNamespace(ok=True, data={"answer": "done"}))
+            run=AsyncMock(return_value=SimpleNamespace(ok=True, data={"answer": [{"customer_id": "1001", "emp_user_id": "manager-1", "result": "done"}]}))
         )
         definition = KehutongSecretaryBatchDefinition()
         ctx = SimpleNamespace(batch=SimpleNamespace(batch_id="bat-1"))
         task = SimpleNamespace(
-            payload={"customer_id": "1001", "emp_user_id": "manager-1"},
+            payload={"groups": [{"customer_id": "1001", "emp_user_id": "manager-1"}]},
             business_key='["1001","manager-1"]',
         )
         runtime_context = {
@@ -613,6 +615,7 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(definition, "agent_config", return_value={"target_agent": {}}),
             patch.object(definition_module, "build_customer_provider", return_value=provider),
+            self.assertLogs(definition_module.logger, level="INFO") as aggregate_logs,
             patch(
                 "app.agents.generic_agent.workflow.build_generic_agent_client",
                 return_value=target_client,
@@ -620,16 +623,20 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
         ):
             result = await definition.execute_task(ctx, task, runtime_context)
 
-        self.assertEqual(result.output["result"], {"answer": "done"})
+        self.assertEqual(result.output["groups"][0]["result"], {"answer": "done"})
+        aggregate_log = aggregate_logs.records[0].msg
+        self.assertEqual(aggregate_log["event"], "kehutong.aggregate_data.ready")
+        self.assertEqual(aggregate_log["chat_row_counts"], [1])
+        self.assertFalse(aggregate_log["parameters_overridden"])
         provider.get_aggregate_data.assert_awaited_once_with(
-            "1001", "manager-1", {"dataDate": "2026-08-26"}
+            "1001", "manager-1", {"dataDate": "2026-08-26"}, batch_id="bat-1", group_index=0
         )
-        agent_inputs = target_client.run.await_args.kwargs["inputs"]
-        self.assertEqual(agent_inputs["customerId"], "1001")
+        agent_inputs = target_client.run.await_args.kwargs["inputs"]["parameters"]
+        self.assertNotIn("customerId", agent_inputs)
         self.assertEqual(agent_inputs["batchRequestId"], 'bat-1:["1001","manager-1"]')
-        self.assertEqual(result.output["emp_user_id"], "manager-1")
-        self.assertIsInstance(agent_inputs["aggregateData"], str)
-        self.assertEqual(json.loads(agent_inputs["aggregateData"]), aggregate_data)
+        self.assertEqual(result.output["groups"][0]["emp_user_id"], "manager-1")
+        self.assertIsInstance(agent_inputs["aggregateData"], list)
+        self.assertEqual(agent_inputs["aggregateData"], [{"customer_id": "1001", "emp_user_id": "manager-1", "aggregate_data": aggregate_data}])
         self.assertNotIn("customerData", agent_inputs)
 
     async def test_agent_submission_creates_durable_batch_and_returns_running(self):

@@ -161,8 +161,7 @@ class GenericAgentClient:
                     run_payload["department_id"] = self.department_id
                 if file_ids:
                     run_payload["file_ids"] = file_ids
-                if inputs:
-                    run_payload["parameters"] = inputs
+                run_payload.update(inputs)
                 if options:
                     run_payload.update(options)
 
