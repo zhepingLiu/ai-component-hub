@@ -103,7 +103,7 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
         req = KehutongSecretaryReq.model_validate({"request_id": "req-minimal"})
 
         self.assertEqual(req.options.batch, BatchOptions())
-        self.assertEqual(req.inputs.customer_list_request.last_id, 0)
+        self.assertEqual(req.inputs.customer_list_request.pageNum, 1)
         self.assertEqual(req.inputs.customer_list_request.pageSize, 50)
         self.assertEqual(
             req.inputs.customer_data_request.dataDate,
@@ -145,7 +145,7 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
             "http://customer/list": [
                 FakeResponse(
                     {
-                        "data": [{"cust_no": "1001", "id": 1001}, {"cust_no": "1002", "id": 1002}],
+                        "data": {"rows": [{"cust_no": "1001"}, {"cust_no": "1002"}], "totalNum": 2},
                         "stateCode": "0000",
                         "message": "success",
                     }
@@ -195,7 +195,7 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertLogs(client_module.logger, level="INFO") as chat_logs,
         ):
             ids = await provider.list_customer_ids(
-                {"last_id": 1000, "pageSize": 50}
+                {"pageNum": 2, "pageSize": 50}
             )
             employees = await provider.list_employee_ids("1001")
             data = await provider.get_aggregate_data(
@@ -239,7 +239,7 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             list_call["json"],
             {
-                "last_id": 1000,
+                "pageNum": 2,
                 "pageSize": 50,
             },
         )
@@ -355,20 +355,18 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
             )
         })
         provider = HttpCustomerDataProvider(config)
-        request = {"last_id": 100, "pageSize": 2}
-        fetch = AsyncMock(side_effect=[
-            {"data": [{"cust_no": "0099", "id": 9}, {"cust_no": "0001", "id": 4}]},
-            {"data": [{"cust_no": "0002", "id": 15}]},
-            {"data": []},
-        ])
+        request = {"pageNum": 2, "pageSize": 2}
+        fetch = AsyncMock(return_value={
+            "data": {"rows": [{"cust_no": "0099"}, {"cust_no": "0001"}], "totalNum": 4}
+        })
         with patch.object(provider, "_request", fetch):
             ids = await provider.list_customer_ids(request)
         self.assertEqual(ids, ["0099", "0001"])
         fetch.assert_awaited_once()
-        self.assertEqual(fetch.await_args.args[1], {"last_id": 100, "pageSize": 2})
-        self.assertEqual(request, {"last_id": 100, "pageSize": 2})
+        self.assertEqual(fetch.await_args.args[1], {"pageNum": 2, "pageSize": 2})
+        self.assertEqual(request, {"pageNum": 2, "pageSize": 2})
 
-    async def test_customer_list_accepts_empty_page_and_records_with_cursor(self):
+    async def test_customer_list_accepts_empty_page_and_records_without_id(self):
         config = CustomerProviderConfig.model_validate({
             name: {"url": "http://customer/" + name} for name in (
                 "customer_list_api", "customer_relations_api", "chat_messages_api", "follow_plan_api",
@@ -376,10 +374,10 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
             )
         })
         provider = HttpCustomerDataProvider(config)
-        for records, expected in (([], []), ([{"cust_no": "0001", "id": 101}], ["0001"])):
-            fetch = AsyncMock(return_value={"data": records})
+        for records, expected in (([], []), ([{"cust_no": "0001"}], ["0001"])):
+            fetch = AsyncMock(return_value={"data": {"rows": records}})
             with self.subTest(records=records), patch.object(provider, "_request", fetch):
-                self.assertEqual(await provider.list_customer_ids({"last_id": 100}), expected)
+                self.assertEqual(await provider.list_customer_ids({"pageNum": 2}), expected)
                 fetch.assert_awaited_once()
 
     async def test_customer_list_rejects_bad_records(self):
@@ -391,16 +389,13 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
         })
         provider = HttpCustomerDataProvider(config)
         for record in (
-            None, {}, {"cust_no": 123, "id": 2},
-            {"cust_no": "a"}, {"cust_no": "a", "id": True},
-            {"cust_no": "a", "id": "2"}, {"cust_no": "a", "id": -1},
-            {"cust_no": "", "id": 2}, {"cust_no": "   "},
+            None, {}, {"cust_no": 123}, {"cust_no": ""}, {"cust_no": "   "},
         ):
-            with self.subTest(record=record), patch.object(provider, "_request", AsyncMock(return_value={"data": [record]})):
+            with self.subTest(record=record), patch.object(provider, "_request", AsyncMock(return_value={"data": {"rows": [record]}})):
                 with self.assertRaises(PermanentCustomerApiError):
-                    await provider.list_customer_ids({"last_id": 0})
+                    await provider.list_customer_ids({"pageNum": 2})
 
-    async def test_customer_page_cursor_uses_record_ids_and_preserves_empty_cursor(self):
+    async def test_customer_page_preserves_reported_total_independent_of_rows(self):
         config = CustomerProviderConfig.model_validate({
             name: {"url": "http://customer/" + name} for name in (
                 "customer_list_api", "customer_relations_api", "chat_messages_api", "follow_plan_api",
@@ -408,37 +403,34 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
             )
         })
         provider = HttpCustomerDataProvider(config)
-        for records, expected in (
-            ([{"cust_no": "0099", "id": 105}, {"cust_no": "0099", "id": 109},
-              {"cust_no": "0001", "id": 107}], 109),
-            ([], 100),
-        ):
+        for records, expected in (([{"cust_no": "0099"}], 0), ([], 100)):
+            response = {"data": {"rows": records, "totalNum": expected}}
             with self.subTest(records=records), patch.object(
-                provider, "_request", AsyncMock(return_value={"data": records})
+                provider, "_request", AsyncMock(return_value=response)
             ):
-                page = await provider.list_customer_page({"last_id": 100})
-                self.assertEqual(page.last_id, expected)
+                page = await provider.list_customer_page({"pageNum": 2})
+                self.assertEqual(page.total_num, expected)
                 self.assertEqual(page.customer_ids, [r["cust_no"] for r in records])
 
-    async def test_agent_get_returns_persisted_cursor_on_success_and_failure(self):
+    async def test_agent_get_returns_persisted_page_num_on_success_and_failure(self):
         from app.routers import agent_runner
         from app.services.job_tracker import InMemoryJobTracker
 
         definition = KehutongSecretaryBatchDefinition()
         tracker = InMemoryJobTracker()
         envelope = SimpleNamespace(
-            request_id="req-cursor", trace_id=None, agent_name="kehutong-secretary",
+            request_id="req-page_num", trace_id=None, agent_name="kehutong-secretary",
             fail_on_any_task_error=False,
         )
         ctx = SimpleNamespace(
             batch=SimpleNamespace(
-                batch_id="bat-cursor", runtime_context={"last_id": 109},
+                batch_id="bat-page", runtime_context={"pagination": {"pageNum": 2}},
                 result={"summary": {"total": 2}}, failed=0,
             ),
             settings=SimpleNamespace(JOB_TTL_SEC=3600), logger=SimpleNamespace(),
         )
         request = SimpleNamespace(
-            method="GET", query_params={"request_id": "req-cursor"},
+            method="GET", query_params={"request_id": "req-page_num"},
             app=SimpleNamespace(state=SimpleNamespace(
                 agent_configs={"kehutong-secretary": {}},
             )),
@@ -457,17 +449,19 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
             await definition.on_batch_finished(ctx)
             response = await agent_runner.run_agent("kehutong-secretary", request)
             self.assertEqual(response.status, "SUCCEEDED")
-            self.assertEqual(response.result["last_id"], 109)
+            self.assertEqual(response.result["pageNum"], 2)
+            self.assertNotIn("last_id", response.result)
             ctx.batch.result = None
             await definition.on_batch_failed(ctx, "upload failed")
             response = await agent_runner.run_agent("kehutong-secretary", request)
             self.assertEqual(response.status, "FAILED")
-            self.assertEqual(response.result["last_id"], 109)
+            self.assertEqual(response.result["pageNum"], 2)
+            self.assertNotIn("last_id", response.result)
             self.assertEqual(response.error, "upload failed")
 
-    def test_customer_cursor_requires_integer_and_rejects_obsolete_field(self):
+    def test_customer_page_num_requires_integer_and_rejects_obsolete_field(self):
         from pydantic import ValidationError
-        for request in ({"last_id": "1"}, {"last_id": True}, {"last_id": -1}, {"last_cust_no": "1"}):
+        for request in ({"pageNum": "1"}, {"pageNum": True}, {"pageNum": 0}, {"pageNum": -1}, {"last_id": 1}):
             with self.subTest(request=request), self.assertRaises(ValidationError):
                 KehutongSecretaryReq.model_validate({"inputs": {"customer_list_request": request}})
 
@@ -507,7 +501,9 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
             patch.object(definition_module, "build_customer_provider", return_value=provider),
         ):
             runtime = await definition.prepare(ctx, {})
-        self.assertEqual(runtime["last_id"], 123)
+        self.assertEqual(runtime["pagination"], {
+            "pageNum": 1, "pageSize": 50, "totalNum": 123, "customerCount": 4,
+        })
         self.assertEqual([call.args for call in provider.list_employee_ids.await_args_list], [("a",), ("b",), ("c",)])
         specs = [spec async for spec in definition.produce_tasks(ctx, {}, runtime)]
         self.assertEqual(specs[0].payload["groups"], [
@@ -644,7 +640,7 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
             {
                 "inputs": {
                     "customer_list_request": {
-                        "last_id": 1000000009,
+                        "pageNum": 2,
                         "pageSize": 50,
                     }
                 },
@@ -682,7 +678,7 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(kwargs["batch_input"]["fail_on_any_task_error"])
         self.assertEqual(
             kwargs["batch_input"]["payload"]["inputs"]["customer_list_request"],
-            {"last_id": 1000000009, "pageSize": 50, "cust_no": None},
+            {"pageNum": 2, "pageSize": 50, "cust_no": None},
         )
         self.assertEqual(
             kwargs["batch_input"]["payload"]["inputs"]["customer_data_request"]["dataDate"],
@@ -741,7 +737,7 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
             ctx = SimpleNamespace(
                 batch=SimpleNamespace(
                     batch_id="bat-1",
-                    runtime_context={"last_id": 123},
+                    runtime_context={"pagination": {"totalNum": 123}},
                     total=4,
                     succeeded=2,
                     failed=2,
@@ -793,7 +789,7 @@ class KehutongBatchAgentTests(unittest.IsolatedAsyncioTestCase):
             local_path = Path(upload.await_args.kwargs["local_file_path"])
             document = json.loads(local_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(result["last_id"], 123)
+        self.assertEqual(result["totalNum"], 123)
         self.assertEqual(len(document["customers"]), 5)
         self.assertEqual([x["customer_id"] for x in document["customers"]], ["1001", "1001", "2001", "2002", "3001"])
         self.assertEqual([x["emp_user_id"] for x in document["customers"]], ["manager-1", "manager-2", "m1", "m2", "m3"])

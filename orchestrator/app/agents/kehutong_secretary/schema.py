@@ -22,7 +22,7 @@ class CustomerDataRequest(BaseModel):
 class CustomerListRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    last_id: int = Field(default=0, ge=0, strict=True)
+    pageNum: int = Field(default=1, ge=1, strict=True)
     pageSize: int = Field(default=50, ge=1, le=2000)
     cust_no: str | None = None
 

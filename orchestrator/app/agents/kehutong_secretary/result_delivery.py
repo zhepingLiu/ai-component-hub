@@ -105,8 +105,7 @@ async def publish_kehutong_result(
     )
     encoded = content.encode("utf-8")
     return {
-        **({"last_id": ctx.batch.runtime_context["last_id"]}
-           if "last_id" in ctx.batch.runtime_context else {}),
+        **ctx.batch.runtime_context.get("pagination", {}),
         "summary": summary,
         "result_url": f"{public_base_url.rstrip('/')}/{server_file}",
         "server_file": server_file,

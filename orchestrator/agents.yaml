@@ -63,7 +63,7 @@ agents:
   #       url: http://10.197.129.35:6603/api/kht/sjfw_mysql/queryActiveCustNo
   #       method: POST
   #       response:
-  #         customer_ids_path: data
+  #         customer_ids_path: data.rows
   #     customer_relations_api:
   #       url: http://10.197.129.35:6603/api/kht/sjfw_mysql/queryCustomerRelate
   #       method: POST

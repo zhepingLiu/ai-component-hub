@@ -19,7 +19,7 @@
 | `request_id`                                  | string                  |   否 | 系统生成 UUID      | 业务请求唯一标识，也是幂等键的一部分。相同 Agent 下重复提交相同 `request_id`，系统返回已有任务状态，不重复创建批次 |
 | `inputs`                                      | object                  |   否 | `{}`               | 业务输入                                                                                                           |
 | `inputs.customer_list_request`                | object                  |   否 | `{}`               | 客户列表查询参数                                                                                                   |
-| `inputs.customer_list_request.last_id`   | integer                 |   否 | `0`                | 本次查询游标，非负整数；由 client 传入并负责后续分页                                                                                |
+| `inputs.customer_list_request.pageNum` | integer | 否 | `1` | 查询页码，从 1 开始，由客户端逐页递增 |
 | `inputs.customer_list_request.pageSize`       | integer                 |   否 | `50`               | 本次客户列表查询条数，取值范围 `1~2000`；服务端仅查询一次                                        |
 | `inputs.customer_data_request`                | object                  |   否 | `{}`               | 客户数据查询参数                                                                                                   |
 | `inputs.customer_data_request.dataDate`       | string(date)            |   否 | 上海时区当天日期   | 业务日期，请求格式为 `YYYY-MM-DD`；调用聊天接口时转换为 `YYYYMMDD`                                                 |
@@ -50,7 +50,7 @@ curl -X POST '{gateway_base_url}/api/agents/kehutong-secretary' \
     "request_id": "kht-20260918-001",
     "inputs": {
       "customer_list_request": {
-        "last_id": 0,
+        "pageNum": 1,
         "pageSize": 50
       },
       "customer_data_request": {
@@ -159,9 +159,9 @@ curl -G '{gateway_base_url}/api/agents/kehutong-secretary' \
 }
 ```
 
-GET `/api/agents/kehutong-secretary?request_id=...` 的完成响应在 `data.result.last_id` 中返回下一页游标。该值为本页客户记录的最大整数 `id`（不会小于本次传入的 `last_id`），不是 `cust_no`，也不受客户去重、员工关系数量或任务分组影响。空页沿用本次传入的游标。下一次 POST 时，将其传入 `inputs.customer_list_request.last_id`，并使用新的 `request_id`。
+GET `/api/agents/kehutong-secretary?request_id=...` 的终态响应在 `data.result` 中返回请求页码 `pageNum`、每页条数 `pageSize`、上游总数 `totalNum`（缺失时为 null）和本页原始记录数 `customerCount`。记录数按客户去重、员工关系展开和任务分组前的 `rows` 长度计算。
 
-游标在准备阶段成功后持久化，完成通知时写入 GET 结果；准备尚未完成时可能没有此字段。准备完成后，即使汇总或交付失败，终态结果仍保留游标，但客户端应先处理失败任务再决定是否翻页。客户列表记录缺少有效整数 `id` 时会报错，避免返回错误游标。历史批次未保存游标时不会补造该字段。
+准备阶段成功后会保存分页信息，即使后续交付失败也会返回。客户端应先处理失败任务。成功后，若 `customerCount < pageSize`（含空页），则结束。若本页已满，保持查询条件和 `pageSize` 不变，将 `pageNum` 加 1，使用新的 `request_id` 提交下一页。总条数恰为整页倍数时会多查一个空页。上游可能在有数据时返回 `totalNum=0`，请勿仅据此停止。
 
 ### 2.5 完成响应示例
 
@@ -180,7 +180,10 @@ GET `/api/agents/kehutong-secretary?request_id=...` 的完成响应在 `data.res
         "cancelled": 0
       },
       "result_url": "http://file-server/results/SSC/kht-20260918-001-result.json",
-      "last_id": 1000000059,
+      "pageNum": 1,
+      "pageSize": 50,
+      "totalNum": 60,
+      "customerCount": 50,
       "server_file": "kht-20260918-001-result.json",
       "size_bytes": 1024,
       "sha256": "<sha256>",
@@ -474,7 +477,7 @@ GET `/api/agents/kehutong-secretary?request_id=...` 的完成响应在 `data.res
 
 ## 8. 实现注意事项
 
-1. 客户列表接口仅按 client 传入的 `last_id` 和 `pageSize` 查询一次，响应 `data` 为 `[{"cust_no":"客户号","id":1}, ...]`。服务端只处理本次响应中的客户，不提取下一页游标，也不循环查询；后续分页由 client 负责。后续业务使用字符串 `cust_no`，不依赖响应中的分页 `id`。
+1. 活跃客户号接口按客户端传入的 `pageNum` 和 `pageSize` 仅查询一次，从 `data.rows` 提取客户记录，例如 `{"data":{"rows":[{"cust_no":"0001"}],"totalNum":1,"pageNum":1,"pageSize":50}}`。客户号须为非空字符串。配置项 `customer_ids_path` 应设为 `data.rows`。
 2. 查询聊天记录和跟进计划会并发执行；任一接口失败都会使当前客户与客户经理组合的子任务进入失败或重试流程。
 3. HTTP `408`、`429`、`500`、`502`、`503`、`504` 默认视为可重试错误；其他 `4xx/5xx` 默认视为永久错误。该集合可通过 `retryable_status_codes` 调整。
 4. 客户依赖接口返回非 JSON 时视为可重试错误；响应结构不符合本文约定时视为永久数据错误。

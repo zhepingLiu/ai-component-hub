@@ -47,7 +47,12 @@ class KehutongSecretaryBatchDefinition(BatchAgentDefinition):
             for emp_user_id in await provider.list_employee_ids(customer_id):
                 relations.append({"customer_id": customer_id, "emp_user_id": emp_user_id})
         return {
-            "last_id": page.last_id,
+            "pagination": {
+                "pageNum": payload.inputs.customer_list_request.pageNum,
+                "pageSize": payload.inputs.customer_list_request.pageSize,
+                "totalNum": page.total_num,
+                "customerCount": len(page.customer_ids),
+            },
             "customer_relations": relations,
             "customer_data_request": payload.inputs.customer_data_request.model_dump(mode="json"),
             "agent_inputs": self.build_agent_inputs(),
@@ -201,8 +206,7 @@ class KehutongSecretaryBatchDefinition(BatchAgentDefinition):
     ) -> None:
         # Preserve pagination metadata even when finalization/delivery fails.
         delivered = dict(result or {})
-        if "last_id" in ctx.batch.runtime_context:
-            delivered["last_id"] = ctx.batch.runtime_context["last_id"]
+        delivered.update(ctx.batch.runtime_context.get("pagination", {}))
         await super()._complete_agent_request(
             ctx, status=status, result=delivered, error=error,
         )

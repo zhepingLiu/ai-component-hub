@@ -25,7 +25,7 @@ class PermanentCustomerApiError(RuntimeError):
 @dataclass(frozen=True)
 class CustomerPage:
     customer_ids: list[str]
-    last_id: int
+    total_num: int | None
 
 
 class CustomerDataProvider(Protocol):
@@ -51,7 +51,7 @@ class HttpCustomerDataProvider:
     async def list_customer_page(self, request: dict[str, Any]) -> CustomerPage:
         api = self.config.customer_list_api
         customer_request = CustomerListRequest.model_validate(request).model_dump(exclude_none=True)
-        path = api.response.customer_ids_path or "data"
+        path = api.response.customer_ids_path or "data.rows"
         payload = await self._request(
             api,
             customer_request,
@@ -63,7 +63,6 @@ class HttpCustomerDataProvider:
                 f"customer id response path '{path}' did not resolve to a list"
             )
         customer_ids: list[str] = []
-        last_id = customer_request["last_id"]
         for index, record in enumerate(customer_records):
             if (
                 not isinstance(record, dict)
@@ -73,14 +72,12 @@ class HttpCustomerDataProvider:
                 raise PermanentCustomerApiError(
                     f"customer response item at index {index} requires string cust_no"
                 )
-            record_id = record.get("id")
-            if type(record_id) is not int or record_id < 0:
-                raise PermanentCustomerApiError(
-                    f"customer response item at index {index} requires non-negative integer id"
-                )
-            last_id = max(last_id, record_id)
             customer_ids.append(record["cust_no"])
-        return CustomerPage(customer_ids=customer_ids, last_id=last_id)
+        data = payload.get("data") if isinstance(payload, dict) else None
+        total = data.get("totalNum") if isinstance(data, dict) else None
+        if total is not None and (type(total) is not int or total < 0):
+            raise PermanentCustomerApiError("totalNum must be a non-negative integer")
+        return CustomerPage(customer_ids=customer_ids, total_num=total)
 
     async def list_employee_ids(self, customer_id: str) -> list[str]:
         payload = await self._request(
